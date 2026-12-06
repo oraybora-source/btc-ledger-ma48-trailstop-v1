@@ -60,11 +60,12 @@ interface AssetView {
   pending: { side: 'buy' | 'sell'; t: number; pct: number; amount: bigint } | null;
   entryPrice: bigint | null; // fill price (open) of the open position, else null
   peak: bigint | null; // highest close since the fill, else null
+  lastT: number; // close time of the last line seen for this asset (-1: none)
 }
 
 const ASSETS = ['ETH', 'SOL', 'RAY'] as const;
 const views = new Map<string, AssetView>();
-for (const a of ASSETS) views.set(a, { closes: [], qty: 0n, pending: null, entryPrice: null, peak: null });
+for (const a of ASSETS) views.set(a, { closes: [], qty: 0n, pending: null, entryPrice: null, peak: null, lastT: -1 });
 
 /** Mirrored BTC balance (pBTC). Starts at 1 BTC; only fills move it. */
 let btc = PBTC_PER_BTC;
@@ -154,9 +155,21 @@ function decide(line: string): object {
   const v = views.get(a)!;
   const o = BigInt(open);
   const k = BigInt(close);
+  const tNum = t as number;
+  // A line that is not strictly later than this asset's previous line is a
+  // duplicate or out-of-order delivery: answer hold WITHOUT mutating any
+  // state, so one bad line can never corrupt the mirrored balance, the
+  // pending order or the moving average. (The rules fail a run that sends
+  // two lines for one candle anyway; this only keeps the bot's own state
+  // clean and deterministic.)
+  if (tNum <= v.lastT) return HOLD;
+  v.lastT = tNum;
   latest.set(a, k);
   v.closes.push(k);
-  resolvePending(v, a, t as number, o);
+  // The moving average only ever reads the last MA_N closes; keep a small
+  // bounded history instead of growing it for the whole run.
+  if (v.closes.length > MA_N + 16) v.closes.splice(0, v.closes.length - (MA_N + 16));
+  resolvePending(v, a, tNum, o);
   if (v.qty > 0n && v.peak !== null && k > v.peak) v.peak = k;
 
   // Too little history for the moving average: hold.
